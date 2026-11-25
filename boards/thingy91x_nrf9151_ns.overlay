@@ -62,3 +62,24 @@
 &accelerometer_hp {
 	status = "okay";
 };
+
+/*
+ * UART1 is the text messaging channel (see CONFIG_HELLO_DECT_TEXT); UART0 stays
+ * the console for logs and shell. The non-secure board DTS disables UART1
+ * because TF-M logs to it by default; the application Kconfig moves TF-M
+ * logging to the shared console UART instead.
+ *
+ * On Thingy:91 X, UART1 reaches the nRF5340 connectivity bridge: USB serial
+ * port 1, and BLE NUS with the custom bridge in thingy91x_bridge/. 115200
+ * matches the bridge's default UART1 speed (the board DTS uses 1 Mbaud).
+ */
+/ {
+	aliases {
+		hello-dect-text-uart = &uart1;
+	};
+};
+
+&uart1 {
+	status = "okay";
+	current-speed = <115200>;
+};

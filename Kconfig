@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
 #
 
-# Defaults for upstream symbols that depend on the IMU streaming options below.
+# Defaults for upstream symbols that depend on the application options below.
 # They must come before Kconfig.zephyr is sourced so they take precedence.
 # Explicit assignments in .conf files still override them.
 
@@ -18,10 +18,19 @@ choice BMI270_TRIGGER_MODE
 	default BMI270_TRIGGER_NONE
 endchoice
 
-# IMU streaming keeps its own UDP socket open next to the listener, mDNS and
-# DNS sockets, so allow more connection slots (matches NET_MAX_CONTEXTS).
+# IMU streaming and text messaging keep their own UDP socket open next to the
+# listener, mDNS and DNS sockets, so allow more connection slots
+# (matches NET_MAX_CONTEXTS).
 config NET_MAX_CONN
-	default 6 if HELLO_DECT_IMU_TX
+	default 6 if HELLO_DECT_IMU_TX || HELLO_DECT_TEXT
+
+# The board overlays give UART1 to the application (text messaging), but TF-M
+# claims UART1 for its logs by default. Move TF-M logging to the console UART
+# (UART0), shared with the application, so TF-M boot and fault output stays
+# visible next to the application logs.
+choice TFM_SECURE_UART_INSTANCE
+	default TFM_SECURE_UART0
+endchoice
 
 source "Kconfig.zephyr"
 
@@ -33,9 +42,40 @@ config HELLO_DECT_MAC_DEMO_INTERVAL
 	help
 	  Interval in seconds for sending demo messages when connected.
 
+config HELLO_DECT_TEXT
+	bool "Text messaging over a UART"
+	default y
+	depends on $(dt_alias_enabled,hello-dect-text-uart)
+	select SERIAL
+	select UART_INTERRUPT_DRIVEN
+	help
+	  Relay lines of text between a UART and the DECT NR+ peer. Each line
+	  (ended by CR or LF) typed on the UART aliased as hello-dect-text-uart
+	  is sent to the peer as one UDP packet (see src/text_packet.h), and text
+	  received from the peer is written to the same UART.
+	  On Thingy:91 X this UART is USB serial port 1 and, with the custom
+	  nRF5340 bridge, BLE NUS. On the nRF9151 DK it is VCOM1.
+
+if HELLO_DECT_TEXT
+
+config HELLO_DECT_TEXT_MAX_LEN
+	int "Maximum text message length (bytes)"
+	range 16 1024
+	default 200
+	help
+	  Longer lines are split into several messages.
+
+config HELLO_DECT_TEXT_THREAD_STACK_SIZE
+	int "Text messaging thread stack size"
+	default 4096
+	help
+	  The text thread sends the packets, so it must fit the
+	  socket/IPv6/DECT NR+ transmit path.
+
+endif # HELLO_DECT_TEXT
+
 config HELLO_DECT_IMU
 	bool "IMU streaming"
-	default y
 	help
 	  Master switch for IMU streaming. When enabled:
 	  - A PT whose board has the BMI270 (accelerometer_hp) enabled in

@@ -11,3 +11,4 @@ project(hello_dect)
 
 target_sources(app PRIVATE src/main.c)
 target_sources_ifdef(CONFIG_HELLO_DECT_IMU_TX app PRIVATE src/imu.c)
+target_sources_ifdef(CONFIG_HELLO_DECT_TEXT app PRIVATE src/text_uart.c)

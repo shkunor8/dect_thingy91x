@@ -37,6 +37,15 @@
 #if defined(CONFIG_HELLO_DECT_IMU_TX)
 #include "imu.h"
 #endif
+#if defined(CONFIG_HELLO_DECT_TEXT)
+#include "text_packet.h"
+#include "text_uart.h"
+#endif
+
+/* Features that send their own UDP packets via hello_dect_udp_send() */
+#if defined(CONFIG_HELLO_DECT_IMU_TX) || defined(CONFIG_HELLO_DECT_TEXT)
+#define HELLO_DECT_APP_TX 1
+#endif
 
 LOG_MODULE_REGISTER(hello_dect, CONFIG_HELLO_DECT_MAC_LOG_LEVEL);
 
@@ -63,7 +72,7 @@ static struct sockaddr_in6 peer_addr;
 static bool peer_resolved;
 static atomic_t recv_socket_atomic = ATOMIC_INIT(-1);
 
-/* UDP port used for both demo messages and IMU packets */
+/* UDP port used for demo messages, IMU and text packets */
 #define HELLO_DECT_UDP_PORT 12345
 
 /* Socket receive timeout in seconds */
@@ -268,36 +277,51 @@ static void hello_dect_mac_stop_udp_listener(void)
 	}
 }
 
-#if defined(CONFIG_HELLO_DECT_IMU_TX)
-/* PT: send one IMU packet to the resolved FT. Called from the IMU thread. */
-static int hello_dect_imu_send(const uint8_t *data, size_t len)
-{
-	static int imu_sock = -1;
-	struct sockaddr_in6 dst;
-	int ret;
+#if defined(HELLO_DECT_APP_TX)
+/* This device's DECT NR+ long RD ID, read once at startup; used as sender ID. */
+static uint32_t own_long_rd_id;
 
-	if (!dect_connected || !peer_resolved) {
+/*
+ * Send one application packet (IMU or text) over a persistent UDP socket.
+ *
+ * @param dst Destination; NULL sends to the resolved peer (peer_addr).
+ *
+ * May be called from several threads; serialized by a mutex.
+ */
+static int hello_dect_udp_send(const uint8_t *data, size_t len,
+			       const struct sockaddr_in6 *dst_in)
+{
+	static K_MUTEX_DEFINE(app_tx_lock);
+	static int app_sock = -1;
+	struct sockaddr_in6 dst;
+	int ret = 0;
+
+	if (!dect_connected || (dst_in == NULL && !peer_resolved)) {
 		return -ENOTCONN;
 	}
 
-	if (imu_sock < 0) {
-		imu_sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-		if (imu_sock < 0) {
-			LOG_ERR("Failed to create IMU socket: %d", errno);
-			return -errno;
+	memcpy(&dst, dst_in ? dst_in : &peer_addr, sizeof(dst));
+	dst.sin6_port = htons(HELLO_DECT_UDP_PORT);
+
+	k_mutex_lock(&app_tx_lock, K_FOREVER);
+
+	if (app_sock < 0) {
+		app_sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+		if (app_sock < 0) {
+			ret = -errno;
+			LOG_ERR("Failed to create application socket: %d", errno);
+			goto out;
 		}
 	}
 
-	memcpy(&dst, &peer_addr, sizeof(dst));
-	dst.sin6_port = htons(HELLO_DECT_UDP_PORT);
-
-	ret = sendto(imu_sock, data, len, 0, (struct sockaddr *)&dst, sizeof(dst));
-	if (ret < 0) {
-		LOG_WRN("IMU sendto failed: %d", errno);
-		return -errno;
+	if (sendto(app_sock, data, len, 0, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+		ret = -errno;
+		LOG_WRN("sendto failed: %d", errno);
 	}
 
-	return 0;
+out:
+	k_mutex_unlock(&app_tx_lock);
+	return ret;
 }
 
 static uint32_t hello_dect_own_long_rd_id(void)
@@ -313,7 +337,98 @@ static uint32_t hello_dect_own_long_rd_id(void)
 
 	return settings.identities.transmitter_long_rd_id;
 }
+#endif /* HELLO_DECT_APP_TX */
+
+#if defined(CONFIG_HELLO_DECT_IMU_TX)
+/* PT: send one IMU packet to the resolved FT. Called from the IMU thread. */
+static int hello_dect_imu_send(const uint8_t *data, size_t len)
+{
+	return hello_dect_udp_send(data, len, NULL);
+}
 #endif /* CONFIG_HELLO_DECT_IMU_TX */
+
+#if defined(CONFIG_HELLO_DECT_TEXT)
+/*
+ * Where text typed on the local UART goes: the last device that sent us text
+ * (lets the FT answer whichever PT spoke last), else the resolved peer.
+ */
+static struct sockaddr_in6 last_text_sender;
+static bool last_text_sender_valid;
+
+/* Called from the text thread for each line typed on the text UART. */
+static void hello_dect_text_line_handler(const uint8_t *text, size_t len)
+{
+	static uint8_t pkt[TEXT_PKT_SIZE(CONFIG_HELLO_DECT_TEXT_MAX_LEN)];
+	struct text_pkt_hdr *hdr = (struct text_pkt_hdr *)pkt;
+	struct sockaddr_in6 dst;
+	bool have_dst;
+	int err;
+
+	have_dst = last_text_sender_valid;
+	if (have_dst) {
+		memcpy(&dst, &last_text_sender, sizeof(dst));
+	}
+
+	hdr->magic[0] = TEXT_PKT_MAGIC0;
+	hdr->magic[1] = TEXT_PKT_MAGIC1;
+	hdr->version = TEXT_PKT_VERSION;
+	hdr->reserved = 0;
+	hdr->device_id = sys_cpu_to_le32(own_long_rd_id);
+	hdr->len = sys_cpu_to_le16((uint16_t)len);
+	memcpy(pkt + sizeof(*hdr), text, len);
+
+	err = hello_dect_udp_send(pkt, TEXT_PKT_SIZE(len), have_dst ? &dst : NULL);
+	if (err == -ENOTCONN) {
+		text_uart_puts(dect_connected ? "! peer not found yet\r\n" : "! not connected\r\n");
+		LOG_WRN("Text not sent: %s", dect_connected ? "peer not resolved" : "not connected");
+	} else if (err) {
+		text_uart_puts("! send failed\r\n");
+	} else {
+		LOG_INF("Text sent (%u bytes): %.*s", (unsigned int)len, (int)len, (const char *)text);
+	}
+}
+
+/* Returns true if the datagram was a text packet (valid or not). */
+static bool hello_dect_handle_text_packet(const uint8_t *buf, size_t len,
+					  const struct sockaddr_in6 *src, const char *src_str)
+{
+	const struct text_pkt_hdr *hdr = (const struct text_pkt_hdr *)buf;
+	char prefix[16];
+	uint16_t text_len;
+	uint32_t device_id;
+
+	if (len < 2 || buf[0] != TEXT_PKT_MAGIC0 || buf[1] != TEXT_PKT_MAGIC1) {
+		return false;
+	}
+
+	if (len < sizeof(*hdr) || hdr->version != TEXT_PKT_VERSION) {
+		LOG_WRN("Malformed text packet (%u bytes) from %s", (unsigned int)len, src_str);
+		return true;
+	}
+
+	text_len = sys_le16_to_cpu(hdr->len);
+	if (len != TEXT_PKT_SIZE(text_len)) {
+		LOG_WRN("Malformed text packet (%u bytes) from %s", (unsigned int)len, src_str);
+		return true;
+	}
+
+	device_id = sys_le32_to_cpu(hdr->device_id);
+
+	/* Replies typed locally go back to this sender. */
+	memcpy(&last_text_sender, src, sizeof(last_text_sender));
+	last_text_sender_valid = true;
+
+	snprintk(prefix, sizeof(prefix), "<%08x> ", device_id);
+	text_uart_puts(prefix);
+	text_uart_write(buf + sizeof(*hdr), text_len);
+	text_uart_puts("\r\n");
+
+	LOG_INF("Text from 0x%08x (%s): %.*s", device_id, src_str, (int)text_len,
+		(const char *)(buf + sizeof(*hdr)));
+
+	return true;
+}
+#endif /* CONFIG_HELLO_DECT_TEXT */
 
 #if defined(CONFIG_HELLO_DECT_IMU)
 /* Per-sender state on the receiving side, used to detect lost IMU packets. */
@@ -445,6 +560,12 @@ static void hello_dect_mac_rx_thread(void)
 				continue;
 			}
 #endif
+#if defined(CONFIG_HELLO_DECT_TEXT)
+			if (hello_dect_handle_text_packet((const uint8_t *)buffer, ret,
+							  &src_addr, addr_str)) {
+				continue;
+			}
+#endif
 			buffer[ret] = '\0';
 			LOG_INF("Received %d bytes from %s: %s",
 				ret, addr_str, buffer);
@@ -493,6 +614,9 @@ static void net_if_event_handler(struct net_mgmt_event_callback *cb,
 		LOG_INF("DECT NR+ interface is DOWN");
 		dect_connected = false;
 		peer_resolved = false;
+#if defined(CONFIG_HELLO_DECT_TEXT)
+		last_text_sender_valid = false;
+#endif
 		/* Reset message counter for new session */
 		message_counter = 0;
 		hello_dect_mac_stop_udp_listener();
@@ -604,9 +728,18 @@ int main(void)
 		return err;
 	}
 #endif
+#if defined(HELLO_DECT_APP_TX)
+	own_long_rd_id = hello_dect_own_long_rd_id();
+#endif
+#if defined(CONFIG_HELLO_DECT_TEXT)
+	err = text_uart_start(hello_dect_text_line_handler);
+	if (err) {
+		LOG_ERR("Failed to start text messaging: %d", err);
+	}
+#endif
 #if defined(CONFIG_HELLO_DECT_IMU_TX)
 	/* Samples are only sent once connected and the FT is resolved. */
-	err = imu_start(hello_dect_imu_send, hello_dect_own_long_rd_id());
+	err = imu_start(hello_dect_imu_send, own_long_rd_id);
 	if (err) {
 		LOG_ERR("Failed to start IMU streaming: %d", err);
 	}
