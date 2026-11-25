@@ -29,6 +29,15 @@
 #include <net/dect/dect_net_l2_mgmt.h>
 #include <net/dect/dect_net_l2.h>
 
+#include <zephyr/sys/byteorder.h>
+
+#if defined(CONFIG_HELLO_DECT_IMU)
+#include "imu_packet.h"
+#endif
+#if defined(CONFIG_HELLO_DECT_IMU_TX)
+#include "imu.h"
+#endif
+
 LOG_MODULE_REGISTER(hello_dect, CONFIG_HELLO_DECT_MAC_LOG_LEVEL);
 
 /* Modem fault handler */
@@ -53,6 +62,9 @@ static uint32_t message_counter;
 static struct sockaddr_in6 peer_addr;
 static bool peer_resolved;
 static atomic_t recv_socket_atomic = ATOMIC_INIT(-1);
+
+/* UDP port used for both demo messages and IMU packets */
+#define HELLO_DECT_UDP_PORT 12345
 
 /* Socket receive timeout in seconds */
 #define SOCKET_RECV_TIMEOUT_SEC 5
@@ -124,7 +136,7 @@ static void hello_dect_mac_resolve_peer_address(void)
 	ret = getaddrinfo(peer_hostname, NULL, &hints, &result);
 	if (ret == 0 && result != NULL) {
 		memcpy(&peer_addr, result->ai_addr, sizeof(peer_addr));
-		peer_addr.sin6_port = htons(12345);
+		peer_addr.sin6_port = htons(HELLO_DECT_UDP_PORT);
 		peer_resolved = true;
 
 		net_addr_ntop(AF_INET6, &peer_addr.sin6_addr, addr_str, sizeof(addr_str));
@@ -165,7 +177,7 @@ static void hello_dect_mac_tx_demo_message(void)
 		struct sockaddr_in6 mcast_addr = {0};
 
 		mcast_addr.sin6_family = AF_INET6;
-		mcast_addr.sin6_port = htons(12345);
+		mcast_addr.sin6_port = htons(HELLO_DECT_UDP_PORT);
 
 		/* Well known IPv6 link local scope all nodes multicast address (FF02::1) */
 		net_ipv6_addr_create_ll_allnodes_mcast((struct in6_addr *)&mcast_addr.sin6_addr);
@@ -229,7 +241,7 @@ static int hello_dect_mac_start_udp_listener(void)
 	}
 
 	addr.sin6_family = AF_INET6;
-	addr.sin6_port = htons(12345);
+	addr.sin6_port = htons(HELLO_DECT_UDP_PORT);
 	addr.sin6_addr = in6addr_any;
 
 	ret = bind(sock, (struct sockaddr *)&addr, sizeof(addr));
@@ -240,7 +252,8 @@ static int hello_dect_mac_start_udp_listener(void)
 	}
 
 	atomic_set(&recv_socket_atomic, sock);
-	LOG_INF("UDP listener started on port 12345 (timeout: %ds)", SOCKET_RECV_TIMEOUT_SEC);
+	LOG_INF("UDP listener started on port %d (timeout: %ds)",
+		HELLO_DECT_UDP_PORT, SOCKET_RECV_TIMEOUT_SEC);
 	return 0;
 }
 
@@ -255,9 +268,143 @@ static void hello_dect_mac_stop_udp_listener(void)
 	}
 }
 
+#if defined(CONFIG_HELLO_DECT_IMU_TX)
+/* PT: send one IMU packet to the resolved FT. Called from the IMU thread. */
+static int hello_dect_imu_send(const uint8_t *data, size_t len)
+{
+	static int imu_sock = -1;
+	struct sockaddr_in6 dst;
+	int ret;
+
+	if (!dect_connected || !peer_resolved) {
+		return -ENOTCONN;
+	}
+
+	if (imu_sock < 0) {
+		imu_sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+		if (imu_sock < 0) {
+			LOG_ERR("Failed to create IMU socket: %d", errno);
+			return -errno;
+		}
+	}
+
+	memcpy(&dst, &peer_addr, sizeof(dst));
+	dst.sin6_port = htons(HELLO_DECT_UDP_PORT);
+
+	ret = sendto(imu_sock, data, len, 0, (struct sockaddr *)&dst, sizeof(dst));
+	if (ret < 0) {
+		LOG_WRN("IMU sendto failed: %d", errno);
+		return -errno;
+	}
+
+	return 0;
+}
+
+static uint32_t hello_dect_own_long_rd_id(void)
+{
+	static struct dect_settings settings;
+	int ret;
+
+	ret = net_mgmt(NET_REQUEST_DECT_SETTINGS_READ, dect_iface, &settings, sizeof(settings));
+	if (ret) {
+		LOG_WRN("Failed to read DECT settings: %d", ret);
+		return 0;
+	}
+
+	return settings.identities.transmitter_long_rd_id;
+}
+#endif /* CONFIG_HELLO_DECT_IMU_TX */
+
+#if defined(CONFIG_HELLO_DECT_IMU)
+/* Per-sender state on the receiving side, used to detect lost IMU packets. */
+#define IMU_RX_MAX_SENDERS 8
+
+struct imu_rx_sender {
+	uint32_t device_id;
+	uint16_t next_seq;
+	uint32_t received;
+	uint32_t lost;
+	bool in_use;
+};
+
+static struct imu_rx_sender imu_rx_senders[IMU_RX_MAX_SENDERS];
+
+static struct imu_rx_sender *imu_rx_sender_get(uint32_t device_id)
+{
+	struct imu_rx_sender *free_slot = NULL;
+
+	for (int i = 0; i < IMU_RX_MAX_SENDERS; i++) {
+		if (imu_rx_senders[i].in_use && imu_rx_senders[i].device_id == device_id) {
+			return &imu_rx_senders[i];
+		}
+		if (!imu_rx_senders[i].in_use && free_slot == NULL) {
+			free_slot = &imu_rx_senders[i];
+		}
+	}
+
+	if (free_slot) {
+		*free_slot = (struct imu_rx_sender){ .device_id = device_id, .in_use = true };
+	}
+	return free_slot;
+}
+
+/* Returns true if the datagram was an IMU packet (valid or not). */
+static bool hello_dect_handle_imu_packet(const uint8_t *buf, size_t len, const char *src)
+{
+	const struct imu_pkt_hdr *hdr = (const struct imu_pkt_hdr *)buf;
+	const struct imu_pkt_sample *s;
+	struct imu_rx_sender *sender;
+	uint32_t device_id;
+	uint16_t seq;
+
+	if (len < 2 || buf[0] != IMU_PKT_MAGIC0 || buf[1] != IMU_PKT_MAGIC1) {
+		return false;
+	}
+
+	if (len < sizeof(*hdr) || hdr->version != IMU_PKT_VERSION || hdr->count == 0 ||
+	    hdr->count > IMU_PKT_MAX_SAMPLES || len != IMU_PKT_SIZE(hdr->count)) {
+		LOG_WRN("Malformed IMU packet (%u bytes) from %s", (unsigned int)len, src);
+		return true;
+	}
+
+	device_id = sys_le32_to_cpu(hdr->device_id);
+	seq = sys_le16_to_cpu(hdr->seq);
+
+	sender = imu_rx_sender_get(device_id);
+	if (sender) {
+		int16_t gap = (int16_t)(seq - sender->next_seq);
+
+		if (sender->received > 0 && gap < 0) {
+			/* Sequence went backwards: the sender restarted, start counting afresh. */
+			LOG_INF("IMU sender 0x%08x restarted (seq %u, expected %u)",
+				device_id, seq, sender->next_seq);
+			sender->received = 0;
+			sender->lost = 0;
+		} else if (sender->received > 0 && gap > 0) {
+			sender->lost += gap;
+		}
+		sender->next_seq = seq + 1;
+		sender->received++;
+	}
+
+	/* Log the first sample of each packet; the full batch is available in hdr/s. */
+	s = (const struct imu_pkt_sample *)(buf + sizeof(*hdr));
+	LOG_INF("IMU 0x%08x seq %u t0 %u ms (%u x %u Hz) "
+		"a[mg] %d %d %d  g[0.1dps] %d %d %d  rx %u lost %u",
+		device_id, seq, sys_le32_to_cpu(hdr->t0_ms), hdr->count,
+		sys_le16_to_cpu(hdr->rate_hz),
+		(int16_t)sys_le16_to_cpu(s->accel_mg[0]), (int16_t)sys_le16_to_cpu(s->accel_mg[1]),
+		(int16_t)sys_le16_to_cpu(s->accel_mg[2]), (int16_t)sys_le16_to_cpu(s->gyro_ddps[0]),
+		(int16_t)sys_le16_to_cpu(s->gyro_ddps[1]), (int16_t)sys_le16_to_cpu(s->gyro_ddps[2]),
+		sender ? sender->received : 0, sender ? sender->lost : 0);
+
+	return true;
+}
+#endif /* CONFIG_HELLO_DECT_IMU */
+
 static void hello_dect_mac_rx_thread(void)
 {
-	char buffer[256];
+	char buffer[512];
 	struct sockaddr_in6 src_addr;
 	socklen_t addr_len;
 	int ret;
@@ -291,9 +438,14 @@ static void hello_dect_mac_rx_thread(void)
 		}
 
 		if (ret > 0) {
-			buffer[ret] = '\0';
 			net_addr_ntop(AF_INET6, &src_addr.sin6_addr,
 				      addr_str, sizeof(addr_str));
+#if defined(CONFIG_HELLO_DECT_IMU)
+			if (hello_dect_handle_imu_packet((const uint8_t *)buffer, ret, addr_str)) {
+				continue;
+			}
+#endif
+			buffer[ret] = '\0';
 			LOG_INF("Received %d bytes from %s: %s",
 				ret, addr_str, buffer);
 		}
@@ -452,6 +604,14 @@ int main(void)
 		return err;
 	}
 #endif
+#if defined(CONFIG_HELLO_DECT_IMU_TX)
+	/* Samples are only sent once connected and the FT is resolved. */
+	err = imu_start(hello_dect_imu_send, hello_dect_own_long_rd_id());
+	if (err) {
+		LOG_ERR("Failed to start IMU streaming: %d", err);
+	}
+#endif
+
 	LOG_INF("Hello DECT application started successfully");
 #if defined(CONFIG_DK_LIBRARY)
 	LOG_INF("Press button 1 to connect, button 2 to disconnect");

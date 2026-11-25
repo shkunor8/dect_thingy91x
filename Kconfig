@@ -4,6 +4,25 @@
 # SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
 #
 
+# Defaults for upstream symbols that depend on the IMU streaming options below.
+# They must come before Kconfig.zephyr is sourced so they take precedence.
+# Explicit assignments in .conf files still override them.
+
+# Only build the BMI270 driver when IMU streaming uses it.
+config BMI270
+	default n if !HELLO_DECT_IMU_TX
+
+# The application paces BMI270 reads with its own timer, so no driver
+# interrupt/trigger thread is needed.
+choice BMI270_TRIGGER_MODE
+	default BMI270_TRIGGER_NONE
+endchoice
+
+# IMU streaming keeps its own UDP socket open next to the listener, mDNS and
+# DNS sockets, so allow more connection slots (matches NET_MAX_CONTEXTS).
+config NET_MAX_CONN
+	default 6 if HELLO_DECT_IMU_TX
+
 source "Kconfig.zephyr"
 
 menu "Hello DECT sample configuration"
@@ -13,6 +32,57 @@ config HELLO_DECT_MAC_DEMO_INTERVAL
 	default 30
 	help
 	  Interval in seconds for sending demo messages when connected.
+
+config HELLO_DECT_IMU
+	bool "IMU streaming"
+	default y
+	help
+	  Master switch for IMU streaming. When enabled:
+	  - A PT whose board has the BMI270 (accelerometer_hp) enabled in
+	    devicetree samples it and sends the samples to the FT in batches
+	    over UDP (see src/imu_packet.h).
+	  - Any device decodes and logs IMU packets it receives.
+	  Disable to remove all IMU code and the IMU-related defaults.
+
+if HELLO_DECT_IMU
+
+config HELLO_DECT_IMU_TX
+	bool
+	default y
+	depends on DECT_DEFAULT_DEV_TYPE_PT
+	depends on $(dt_nodelabel_enabled,accelerometer_hp)
+	select SENSOR
+	help
+	  Set automatically when this device samples and sends IMU data:
+	  a PT with the BMI270 enabled in devicetree.
+
+if HELLO_DECT_IMU_TX
+
+config HELLO_DECT_IMU_SAMPLE_RATE_HZ
+	int "IMU sample rate (Hz)"
+	range 1 400
+	default 50
+	help
+	  Rate at which accelerometer and gyroscope samples are read.
+
+config HELLO_DECT_IMU_SAMPLES_PER_PACKET
+	int "IMU samples per packet"
+	range 1 32
+	default 10
+	help
+	  Number of samples batched into each UDP datagram. Packet rate is
+	  sample rate divided by this value.
+
+config HELLO_DECT_IMU_THREAD_STACK_SIZE
+	int "IMU thread stack size"
+	default 4096
+	help
+	  The IMU thread also sends the packets, so it must fit the
+	  socket/IPv6/DECT NR+ transmit path.
+
+endif # HELLO_DECT_IMU_TX
+
+endif # HELLO_DECT_IMU
 
 module=HELLO_DECT_MAC
 module-str=Hello DECT sample application

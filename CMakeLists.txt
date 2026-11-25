@@ -10,3 +10,4 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(hello_dect)
 
 target_sources(app PRIVATE src/main.c)
+target_sources_ifdef(CONFIG_HELLO_DECT_IMU_TX app PRIVATE src/imu.c)

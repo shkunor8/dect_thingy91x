@@ -57,3 +57,8 @@
 		};
 	};
 };
+
+/* BMI270 6-axis IMU (accelerometer + gyroscope) on SPI3, used for IMU streaming. */
+&accelerometer_hp {
+	status = "okay";
+};
