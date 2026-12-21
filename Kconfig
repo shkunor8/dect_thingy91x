@@ -36,9 +36,20 @@ source "Kconfig.zephyr"
 
 menu "Hello DECT sample configuration"
 
+config HELLO_DECT_DEMO_MESSAGES
+	bool "Periodic demo messages"
+	default y
+	help
+	  Send the original hello_dect "Hello DECT NR+ from PT/FT ... Message #N"
+	  UDP message to the peer every HELLO_DECT_MAC_DEMO_INTERVAL seconds,
+	  and log it. These go to the console only, never to the text UART.
+	  Disable to keep the logs free of demo traffic; peer address
+	  resolution (needed by text messaging and IMU streaming) still runs.
+
 config HELLO_DECT_MAC_DEMO_INTERVAL
 	int "Demo message interval in seconds"
 	default 30
+	depends on HELLO_DECT_DEMO_MESSAGES
 	help
 	  Interval in seconds for sending demo messages when connected.
 

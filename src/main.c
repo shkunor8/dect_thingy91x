@@ -93,36 +93,50 @@ static char *peer_hostname = "dect-nr+-ft-device.local";
 
 /* Forward declarations */
 static void hello_dect_max_tx_work_handler(struct k_work *work);
+#if defined(CONFIG_HELLO_DECT_DEMO_MESSAGES)
 static void hello_dect_mac_tx_demo_message(void);
+#endif
 static void hello_dect_mac_resolve_peer_address(void);
 static void hello_dect_mac_set_hostname(void);
 static void hello_dect_mac_rx_thread(void);
 
-/* Demo work definition */
+/* Peer resolution (and, if enabled, demo message) work */
 static K_WORK_DELAYABLE_DEFINE(tx_work, hello_dect_max_tx_work_handler);
 
-/* LED 2 turn-off work definition */
-#if defined(CONFIG_DK_LIBRARY)
+/* Retry interval for resolving the peer when demo messages are disabled */
+#define PEER_RESOLVE_RETRY_SEC 10
+
+/* LED 2 turn-off work definition (LED 2 blinks on each demo message sent) */
+#if defined(CONFIG_DK_LIBRARY) && defined(CONFIG_HELLO_DECT_DEMO_MESSAGES)
 static void hello_dect_led2_off_work_handler(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(led2_off_work, hello_dect_led2_off_work_handler);
 #endif
 
 static void hello_dect_max_tx_work_handler(struct k_work *work)
 {
-	if (dect_connected) {
-		/* Try to resolve peer if not already resolved */
-		if (!peer_resolved) {
-			hello_dect_mac_resolve_peer_address();
-		}
-		hello_dect_mac_tx_demo_message();
-
-		/* Reschedule work */
-		k_work_schedule(&tx_work,
-				K_SECONDS(CONFIG_HELLO_DECT_MAC_DEMO_INTERVAL));
+	if (!dect_connected) {
+		return;
 	}
+
+	/* Try to resolve peer if not already resolved */
+	if (!peer_resolved) {
+		hello_dect_mac_resolve_peer_address();
+	}
+
+#if defined(CONFIG_HELLO_DECT_DEMO_MESSAGES)
+	hello_dect_mac_tx_demo_message();
+
+	/* Reschedule work */
+	k_work_schedule(&tx_work, K_SECONDS(CONFIG_HELLO_DECT_MAC_DEMO_INTERVAL));
+#else
+	/* No demo traffic: only keep retrying until the peer is resolved. */
+	if (!peer_resolved) {
+		k_work_schedule(&tx_work, K_SECONDS(PEER_RESOLVE_RETRY_SEC));
+	}
+#endif
 }
 
-#if defined(CONFIG_DK_LIBRARY)
+#if defined(CONFIG_DK_LIBRARY) && defined(CONFIG_HELLO_DECT_DEMO_MESSAGES)
 static void hello_dect_led2_off_work_handler(struct k_work *work)
 {
 	/* Turn off LED 2 after 1 second delay */
@@ -158,6 +172,7 @@ static void hello_dect_mac_resolve_peer_address(void)
 	}
 }
 
+#if defined(CONFIG_HELLO_DECT_DEMO_MESSAGES)
 static void hello_dect_mac_tx_demo_message(void)
 {
 	int sock, ret;
@@ -214,6 +229,7 @@ static void hello_dect_mac_tx_demo_message(void)
 
 	close(sock);
 }
+#endif /* CONFIG_HELLO_DECT_DEMO_MESSAGES */
 
 static void hello_dect_mac_print_network_info(struct net_if *iface)
 {
