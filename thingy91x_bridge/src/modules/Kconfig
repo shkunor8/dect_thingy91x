@@ -67,6 +67,27 @@ source "subsys/logging/Kconfig.template.log_config"
 
 endif
 
+config BRIDGE_TEXT_UART_IDX
+	int "UART carrying hello_dect text messaging"
+	range 0 1
+	default 1
+	help
+	  Index of the UART (towards the nRF91) that carries hello_dect text
+	  messaging. UART_<n> is also USB serial port <n>. hello_dect uses 1,
+	  keeping UART_0 / USB serial port 0 for the nRF91 console (logs and
+	  shell).
+
+config BRIDGE_TEXT_UART_FIXED_BAUD
+	bool "Keep the text UART at its devicetree baud rate"
+	default y
+	help
+	  Ignore baud rate changes requested through the USB CDC port of the
+	  text UART. Upstream applies the host's line coding to the UART, but
+	  the nRF91 side runs at a fixed 115200, so any other host setting
+	  (Linux uses 9600 when the port is enumerated) garbles the text. With
+	  this enabled, the host may open USB serial port <n> at any baud rate.
+	  Applies whether or not BLE is enabled.
+
 config BRIDGE_BLE_ENABLE
 	bool "Enable BLE UART Service"
 	depends on BT_NUS
@@ -83,6 +104,8 @@ source "subsys/logging/Kconfig.template.log_config"
 
 config BRIDGE_BLE_ALWAYS_ON
 	bool "Enable BLE always active"
+	# hello_dect: BLE (when enabled) is active from boot.
+	default y
 	help
 	  This option sets BLE as always active.
 	  When not always active, it has to be enabled via config file change.
@@ -96,19 +119,10 @@ config BRIDGE_BLE_RX_APPEND_NEWLINE
 	  each message as one write without a line ending, while hello_dect
 	  splits incoming text into messages at line endings.
 
-config BRIDGE_BLE_UART_FIXED_BAUD
-	bool "Keep the BLE-bridged UART at its devicetree baud rate"
-	default y
-	help
-	  Ignore baud rate changes requested through the USB CDC port that
-	  shares the BLE-bridged UART. Without this, the host's line coding
-	  (9600 by default on Linux when the port is enumerated) is applied
-	  to the UART, and BLE traffic to/from the nRF91 is garbled.
-
 config BRIDGE_BLE_UART_IDX
 	int "UART bridged to the BLE UART Service"
 	range 0 1
-	default 1
+	default BRIDGE_TEXT_UART_IDX
 	help
 	  Index of the UART (towards the nRF91) that the BLE NUS service is
 	  connected to. The stock Connectivity Bridge uses 0 (the nRF91

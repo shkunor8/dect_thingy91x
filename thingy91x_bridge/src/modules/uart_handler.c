@@ -205,13 +205,13 @@ static void set_uart_baudrate(uint8_t dev_idx, uint32_t baudrate)
 		return;
 	}
 
-#if CONFIG_BRIDGE_BLE_ENABLE && CONFIG_BRIDGE_BLE_UART_FIXED_BAUD
-	/* hello_dect: the BLE-bridged UART is shared by BLE NUS and a USB CDC
-	 * port. The host's CDC line coding (Linux defaults to 9600 when the
-	 * port is enumerated, even unopened) must not change the speed the
-	 * nRF91 side uses, or BLE traffic is garbled. Keep the DTS speed.
+#if CONFIG_BRIDGE_TEXT_UART_FIXED_BAUD
+	/* hello_dect: the text UART runs at a fixed speed on the nRF91 side.
+	 * The host's CDC line coding (Linux defaults to 9600 when the port is
+	 * enumerated, even unopened) must not change it, or text over USB and
+	 * BLE is garbled. Keep the DTS speed.
 	 */
-	if (dev_idx == CONFIG_BRIDGE_BLE_UART_IDX &&
+	if (dev_idx == CONFIG_BRIDGE_TEXT_UART_IDX &&
 	    baudrate != uart_default_baudrate[dev_idx]) {
 		LOG_DBG("UART_%d: ignoring baudrate %u (fixed)", dev_idx, baudrate);
 		return;
@@ -393,7 +393,11 @@ static bool app_event_handler(const struct app_event_header *aeh)
 		const struct ble_data_event *event =
 			cast_ble_data_event(aeh);
 		/* Only one BLE Service instance: map to UART_<CONFIG_BRIDGE_BLE_UART_IDX> */
+#if defined(CONFIG_BRIDGE_BLE_UART_IDX)
 		uint8_t dev_idx = CONFIG_BRIDGE_BLE_UART_IDX;
+#else
+		uint8_t dev_idx = 0; /* BLE disabled: no ble_data_event is ever sent */
+#endif
 
 		if (!devices[dev_idx]) {
 			return false;
