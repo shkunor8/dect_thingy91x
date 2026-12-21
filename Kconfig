@@ -60,12 +60,20 @@ config HELLO_DECT_TEXT
 	select SERIAL
 	select UART_INTERRUPT_DRIVEN
 	help
-	  Relay lines of text between a UART and the DECT NR+ peer. Each line
-	  (ended by CR or LF) typed on the UART aliased as hello-dect-text-uart
-	  is sent to the peer as one UDP packet (see src/text_packet.h), and text
-	  received from the peer is written to the same UART.
-	  On Thingy:91 X this UART is USB serial port 1 and, with the custom
-	  nRF5340 bridge, BLE NUS. On the nRF9151 DK it is VCOM1.
+	  Relay lines of text between a UART and the other devices of the
+	  cluster (one FT, several PTs). Each line (ended by CR or LF) typed
+	  on the UART aliased as hello-dect-text-uart is sent as one UDP
+	  packet (see src/text_packet.h); text received is written to the
+	  same UART as "<sender-id> text", "<sender-id to all> text" or
+	  "<sender-id to group> text".
+	  Syntax on the text UART:
+	    PT:   <text> or @ft <text>     to the FT
+	          @<id> <text>             to one other device
+	    FT:   <text> or @all <text>    to all PTs
+	          @<id>[,<id>...] <text>   to one or several PTs
+	    Both: /who                     list the FT and the PTs
+	  On Thingy:91 X this UART is USB serial port 1 (and BLE NUS, if
+	  enabled in the custom nRF5340 bridge). On the nRF9151 DK it is VCOM1.
 
 if HELLO_DECT_TEXT
 

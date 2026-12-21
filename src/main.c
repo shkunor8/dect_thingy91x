@@ -38,6 +38,7 @@
 #include "imu.h"
 #endif
 #if defined(CONFIG_HELLO_DECT_TEXT)
+#include <net/dect/dect_utils.h>
 #include "text_packet.h"
 #include "text_uart.h"
 #endif
@@ -365,43 +366,447 @@ static int hello_dect_imu_send(const uint8_t *data, size_t len)
 
 #if defined(CONFIG_HELLO_DECT_TEXT)
 /*
- * Where text typed on the local UART goes: the last device that sent us text
- * (lets the FT answer whichever PT spoke last), else the resolved peer.
+ * Text messaging in a star cluster: one FT, several PTs.
+ *
+ * Every device has the link-local address fe80::<FT ID>:<own ID>, so any device
+ * can be addressed by its 32-bit long RD ID. The DECT NR+ L2 on the FT forwards
+ * unicast between PTs, and copies link-local multicast (ff02::1) to all PTs.
+ *
+ * Text UART syntax:
+ *   PT:   <text>                  to the FT
+ *         @ft <text>              to the FT
+ *         @<id> <text>            to one other device (PT or FT)
+ *   FT:   <text>, @all <text>     to all PTs
+ *         @<id>[,<id>...] <text>  to one or several PTs
+ *   Both: /who                    list the FT and the PTs
+ * IDs are long RD IDs in hex, as shown in received-message prefixes.
  */
-static struct sockaddr_in6 last_text_sender;
-static bool last_text_sender_valid;
 
-/* Called from the text thread for each line typed on the text UART. */
-static void hello_dect_text_line_handler(const uint8_t *text, size_t len)
+#if defined(CONFIG_DECT_CLUSTER_MAX_CHILD_ASSOCIATION_COUNT)
+#define TEXT_MAX_PTS CONFIG_DECT_CLUSTER_MAX_CHILD_ASSOCIATION_COUNT
+#else
+#define TEXT_MAX_PTS 20
+#endif
+
+/* FT: associated PTs, kept from association events. PT: our FT (parent). */
+static K_MUTEX_DEFINE(text_roster_lock);
+static uint32_t text_roster[TEXT_MAX_PTS];
+static int text_roster_count;
+static uint32_t text_parent_id;
+
+static struct net_mgmt_event_callback dect_assoc_cb;
+
+static void text_reply(const char *msg)
 {
-	static uint8_t pkt[TEXT_PKT_SIZE(CONFIG_HELLO_DECT_TEXT_MAX_LEN)];
-	struct text_pkt_hdr *hdr = (struct text_pkt_hdr *)pkt;
-	struct sockaddr_in6 dst;
-	bool have_dst;
-	int err;
+	text_uart_puts(msg);
+	text_uart_puts("\r\n");
+}
 
-	have_dst = last_text_sender_valid;
-	if (have_dst) {
-		memcpy(&dst, &last_text_sender, sizeof(dst));
+static bool text_roster_has(uint32_t id)
+{
+	bool found = false;
+
+	k_mutex_lock(&text_roster_lock, K_FOREVER);
+	for (int i = 0; i < text_roster_count; i++) {
+		if (text_roster[i] == id) {
+			found = true;
+			break;
+		}
 	}
+	k_mutex_unlock(&text_roster_lock);
+
+	return found;
+}
+
+/* Copy the roster; returns the number of PTs. */
+static int text_roster_copy(uint32_t *ids, int max)
+{
+	int n;
+
+	k_mutex_lock(&text_roster_lock, K_FOREVER);
+	n = MIN(text_roster_count, max);
+	memcpy(ids, text_roster, n * sizeof(ids[0]));
+	k_mutex_unlock(&text_roster_lock);
+
+	return n;
+}
+
+static void text_roster_update(uint32_t id, bool add)
+{
+	k_mutex_lock(&text_roster_lock, K_FOREVER);
+	for (int i = 0; i < text_roster_count; i++) {
+		if (text_roster[i] == id) {
+			if (!add) {
+				text_roster[i] = text_roster[--text_roster_count];
+			}
+			k_mutex_unlock(&text_roster_lock);
+			return;
+		}
+	}
+	if (add && text_roster_count < TEXT_MAX_PTS) {
+		text_roster[text_roster_count++] = id;
+	}
+	k_mutex_unlock(&text_roster_lock);
+}
+
+static void text_roster_clear(void)
+{
+	k_mutex_lock(&text_roster_lock, K_FOREVER);
+	text_roster_count = 0;
+	text_parent_id = 0;
+	k_mutex_unlock(&text_roster_lock);
+}
+
+static void hello_dect_assoc_event_handler(struct net_mgmt_event_callback *cb,
+					   uint64_t mgmt_event, struct net_if *iface)
+{
+	const struct dect_association_changed_evt *evt = cb->info;
+	bool created;
+
+	if (mgmt_event != NET_EVENT_DECT_ASSOCIATION_CHANGED || evt == NULL) {
+		return;
+	}
+
+	if (evt->association_change_type == DECT_ASSOCIATION_CREATED) {
+		created = true;
+	} else if (evt->association_change_type == DECT_ASSOCIATION_RELEASED) {
+		created = false;
+	} else {
+		return;
+	}
+
+	if (evt->neighbor_role == DECT_NEIGHBOR_ROLE_CHILD) {
+		text_roster_update(evt->long_rd_id, created);
+		LOG_INF("PT %08x %s", evt->long_rd_id, created ? "joined" : "left");
+	} else {
+		k_mutex_lock(&text_roster_lock, K_FOREVER);
+		text_parent_id = created ? evt->long_rd_id : 0;
+		k_mutex_unlock(&text_roster_lock);
+	}
+}
+
+/* Long RD ID of the cluster's FT (this device, on the FT). 0 if not known yet. */
+static uint32_t text_ft_id(void)
+{
+#if defined(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)
+	return own_long_rd_id;
+#else
+	uint32_t id;
+	struct net_in6_addr *ll;
+
+	k_mutex_lock(&text_roster_lock, K_FOREVER);
+	id = text_parent_id;
+	k_mutex_unlock(&text_roster_lock);
+	if (id) {
+		return id;
+	}
+
+	/* Fallback: our link-local address is fe80::<FT ID>:<own ID>. */
+	ll = net_if_ipv6_get_ll(dect_iface, NET_ADDR_ANY_STATE);
+	return ll ? dect_utils_lib_sink_rd_id_from_ipv6_addr((struct in6_addr *)ll) : 0;
+#endif
+}
+
+/* Link-local unicast address of a device in this cluster. */
+static bool text_addr_for_id(uint32_t id, struct sockaddr_in6 *sa)
+{
+	struct in6_addr prefix = {0};
+	uint32_t ft_id = text_ft_id();
+
+	if (ft_id == 0 || id == 0) {
+		return false;
+	}
+
+	prefix.s6_addr[0] = 0xfe;
+	prefix.s6_addr[1] = 0x80;
+	memset(sa, 0, sizeof(*sa));
+	sa->sin6_family = AF_INET6;
+
+	return dect_utils_lib_net_ipv6_addr_create_from_sink_and_long_rd_id(
+		prefix, ft_id, id, (struct in6_addr *)&sa->sin6_addr);
+}
+
+static size_t text_pkt_build(uint8_t *buf, enum text_pkt_type type, enum text_pkt_scope scope,
+			     const void *payload, size_t len)
+{
+	struct text_pkt_hdr *hdr = (struct text_pkt_hdr *)buf;
 
 	hdr->magic[0] = TEXT_PKT_MAGIC0;
 	hdr->magic[1] = TEXT_PKT_MAGIC1;
 	hdr->version = TEXT_PKT_VERSION;
-	hdr->reserved = 0;
+	hdr->type = type;
 	hdr->device_id = sys_cpu_to_le32(own_long_rd_id);
+	hdr->scope = scope;
+	hdr->reserved = 0;
 	hdr->len = sys_cpu_to_le16((uint16_t)len);
-	memcpy(pkt + sizeof(*hdr), text, len);
-
-	err = hello_dect_udp_send(pkt, TEXT_PKT_SIZE(len), have_dst ? &dst : NULL);
-	if (err == -ENOTCONN) {
-		text_uart_puts(dect_connected ? "! peer not found yet\r\n" : "! not connected\r\n");
-		LOG_WRN("Text not sent: %s", dect_connected ? "peer not resolved" : "not connected");
-	} else if (err) {
-		text_uart_puts("! send failed\r\n");
-	} else {
-		LOG_INF("Text sent (%u bytes): %.*s", (unsigned int)len, (int)len, (const char *)text);
+	if (len) {
+		memcpy(buf + sizeof(*hdr), payload, len);
 	}
+
+	return TEXT_PKT_SIZE(len);
+}
+
+/* Parse a long RD ID: 1-8 hex digits, optional 0x prefix. */
+static bool text_parse_id(const char *s, uint32_t *id)
+{
+	uint32_t v = 0;
+	int digits = 0;
+
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		s += 2;
+	}
+	for (; *s; s++, digits++) {
+		char c = *s;
+
+		if (digits == 8) {
+			return false;
+		}
+		v <<= 4;
+		if (c >= '0' && c <= '9') {
+			v |= c - '0';
+		} else if (c >= 'a' && c <= 'f') {
+			v |= c - 'a' + 10;
+		} else if (c >= 'A' && c <= 'F') {
+			v |= c - 'A' + 10;
+		} else {
+			return false;
+		}
+	}
+	if (digits == 0 || v == 0) {
+		return false;
+	}
+	*id = v;
+	return true;
+}
+
+static bool text_word_is(const char *word, const char *keyword)
+{
+	for (; *word && *keyword; word++, keyword++) {
+		char c = (*word >= 'A' && *word <= 'Z') ? *word - 'A' + 'a' : *word;
+
+		if (c != *keyword) {
+			return false;
+		}
+	}
+	return *word == '\0' && *keyword == '\0';
+}
+
+/* /who: the FT prints its roster; a PT asks the FT. */
+static void text_cmd_who(void)
+{
+#if defined(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)
+	uint32_t ids[TEXT_MAX_PTS];
+	char line[40];
+	int n = text_roster_copy(ids, ARRAY_SIZE(ids));
+
+	snprintk(line, sizeof(line), "FT %08x (you)", own_long_rd_id);
+	text_reply(line);
+	for (int i = 0; i < n; i++) {
+		snprintk(line, sizeof(line), "PT %08x", ids[i]);
+		text_reply(line);
+	}
+	snprintk(line, sizeof(line), "(%d PT%s)", n, n == 1 ? "" : "s");
+	text_reply(line);
+#else
+	uint8_t pkt[TEXT_PKT_SIZE(0)];
+	struct sockaddr_in6 dst;
+	size_t len;
+
+	if (!dect_connected) {
+		text_reply("! not connected");
+		return;
+	}
+	if (!text_addr_for_id(text_ft_id(), &dst)) {
+		text_reply("! FT not known yet");
+		return;
+	}
+	len = text_pkt_build(pkt, TEXT_PKT_TYPE_WHO_REQ, TEXT_PKT_SCOPE_DIRECT, NULL, 0);
+	if (hello_dect_udp_send(pkt, len, &dst)) {
+		text_reply("! send failed");
+	}
+#endif
+}
+
+/* Called from the text thread for each line typed on the text UART. */
+static void hello_dect_text_line_handler(const uint8_t *text, size_t text_len)
+{
+	static uint8_t pkt[TEXT_PKT_SIZE(CONFIG_HELLO_DECT_TEXT_MAX_LEN)];
+	char line[CONFIG_HELLO_DECT_TEXT_MAX_LEN + 1];
+	uint32_t targets[TEXT_MAX_PTS];
+	int n_targets = 0;
+	bool to_all = false;
+	struct sockaddr_in6 dst;
+	char reply[64];
+	const char *msg;
+	size_t msg_len, len;
+	char *p;
+	int sent = 0;
+
+	memcpy(line, text, text_len);
+	line[text_len] = '\0';
+	for (p = line; *p == ' '; p++) {
+	}
+	if (*p == '\0') {
+		return;
+	}
+
+	if (strncmp(p, "/who", 4) == 0 && (p[4] == '\0' || p[4] == ' ')) {
+		text_cmd_who();
+		return;
+	}
+
+	if (*p == '@') {
+		char *tok = p + 1;
+		char *sp = strchr(tok, ' ');
+
+		if (sp == NULL) {
+			text_reply("! usage: @<target> <message>");
+			return;
+		}
+		*sp = '\0';
+		for (msg = sp + 1; *msg == ' '; msg++) {
+		}
+
+		if (text_word_is(tok, "all")) {
+			if (!IS_ENABLED(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)) {
+				text_reply("! @all is only available on the FT");
+				return;
+			}
+			to_all = true;
+		} else if (text_word_is(tok, "ft")) {
+			if (IS_ENABLED(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)) {
+				text_reply("! this is the FT: use @all or @<id>");
+				return;
+			}
+			targets[n_targets++] = text_ft_id();
+			if (targets[0] == 0) {
+				text_reply("! FT not known yet");
+				return;
+			}
+		} else {
+			for (char *id_str = strtok_r(tok, ",", &sp); id_str;
+			     id_str = strtok_r(NULL, ",", &sp)) {
+				if (n_targets == ARRAY_SIZE(targets) ||
+				    !text_parse_id(id_str, &targets[n_targets])) {
+					snprintk(reply, sizeof(reply), "! bad ID '%s'", id_str);
+					text_reply(reply);
+					return;
+				}
+				if (targets[n_targets] == own_long_rd_id) {
+					text_reply("! that ID is this device");
+					return;
+				}
+				n_targets++;
+			}
+			if (n_targets == 0) {
+				text_reply("! usage: @<target> <message>");
+				return;
+			}
+			if (n_targets > 1 && !IS_ENABLED(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)) {
+				text_reply("! a PT sends to one device: @ft or @<id>");
+				return;
+			}
+		}
+	} else {
+		msg = p;
+		if (IS_ENABLED(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)) {
+			to_all = true;
+		} else {
+			targets[n_targets] = text_ft_id();
+			if (targets[n_targets] == 0) {
+				text_reply(dect_connected ? "! FT not known yet" : "! not connected");
+				return;
+			}
+			n_targets++;
+		}
+	}
+
+	msg_len = strlen(msg);
+	if (msg_len == 0) {
+		text_reply("! empty message");
+		return;
+	}
+	if (!dect_connected) {
+		text_reply("! not connected");
+		return;
+	}
+
+	if (to_all) {
+		if (text_roster_copy(targets, ARRAY_SIZE(targets)) == 0) {
+			text_reply("! no PTs connected");
+			return;
+		}
+		memset(&dst, 0, sizeof(dst));
+		dst.sin6_family = AF_INET6;
+		net_ipv6_addr_create_ll_allnodes_mcast((struct in6_addr *)&dst.sin6_addr);
+		len = text_pkt_build(pkt, TEXT_PKT_TYPE_MSG, TEXT_PKT_SCOPE_ALL, msg, msg_len);
+		if (hello_dect_udp_send(pkt, len, &dst)) {
+			text_reply("! send failed");
+			return;
+		}
+		LOG_INF("Text sent to all PTs (%u bytes): %s", (unsigned int)msg_len, msg);
+		return;
+	}
+
+	len = text_pkt_build(pkt, TEXT_PKT_TYPE_MSG,
+			     n_targets > 1 ? TEXT_PKT_SCOPE_GROUP : TEXT_PKT_SCOPE_DIRECT,
+			     msg, msg_len);
+	for (int i = 0; i < n_targets; i++) {
+		if (IS_ENABLED(CONFIG_DECT_DEFAULT_DEV_TYPE_FT) && !text_roster_has(targets[i])) {
+			snprintk(reply, sizeof(reply), "! %08x is not connected (see /who)",
+				 targets[i]);
+			text_reply(reply);
+			continue;
+		}
+		if (!text_addr_for_id(targets[i], &dst) || hello_dect_udp_send(pkt, len, &dst)) {
+			snprintk(reply, sizeof(reply), "! send to %08x failed", targets[i]);
+			text_reply(reply);
+			continue;
+		}
+		LOG_INF("Text sent to %08x (%u bytes): %s", targets[i], (unsigned int)msg_len, msg);
+		sent++;
+	}
+	ARG_UNUSED(sent);
+}
+
+/* FT: answer a PT's /who with [FT ID, PT IDs...]. Called from the RX thread. */
+static void text_send_who_resp(const struct sockaddr_in6 *src)
+{
+	uint8_t pkt[TEXT_PKT_SIZE(sizeof(uint32_t) * (TEXT_MAX_PTS + 1))];
+	uint32_t ids[TEXT_MAX_PTS + 1];
+	struct sockaddr_in6 dst;
+	int n;
+	size_t len;
+
+	ids[0] = own_long_rd_id;
+	n = 1 + text_roster_copy(&ids[1], TEXT_MAX_PTS);
+	for (int i = 0; i < n; i++) {
+		ids[i] = sys_cpu_to_le32(ids[i]);
+	}
+
+	memcpy(&dst, src, sizeof(dst));
+	len = text_pkt_build(pkt, TEXT_PKT_TYPE_WHO_RESP, TEXT_PKT_SCOPE_DIRECT, ids,
+			     n * sizeof(ids[0]));
+	if (hello_dect_udp_send(pkt, len, &dst)) {
+		LOG_WRN("Failed to send /who response");
+	}
+}
+
+/* PT: print the FT's /who response. */
+static void text_print_who_resp(const uint8_t *payload, size_t len)
+{
+	char line[40];
+	int n = len / sizeof(uint32_t);
+
+	for (int i = 0; i < n; i++) {
+		uint32_t id = sys_get_le32(payload + i * sizeof(uint32_t));
+
+		snprintk(line, sizeof(line), "%s %08x%s", i == 0 ? "FT" : "PT", id,
+			 id == own_long_rd_id ? " (you)" : "");
+		text_reply(line);
+	}
+	snprintk(line, sizeof(line), "(%d PT%s)", n - 1, n == 2 ? "" : "s");
+	text_reply(line);
 }
 
 /* Returns true if the datagram was a text packet (valid or not). */
@@ -409,38 +814,59 @@ static bool hello_dect_handle_text_packet(const uint8_t *buf, size_t len,
 					  const struct sockaddr_in6 *src, const char *src_str)
 {
 	const struct text_pkt_hdr *hdr = (const struct text_pkt_hdr *)buf;
-	char prefix[16];
-	uint16_t text_len;
-	uint32_t device_id;
+	const uint8_t *payload = buf + sizeof(*hdr);
+	char prefix[32];
+	uint16_t payload_len;
+	uint32_t sender;
 
 	if (len < 2 || buf[0] != TEXT_PKT_MAGIC0 || buf[1] != TEXT_PKT_MAGIC1) {
 		return false;
 	}
 
-	if (len < sizeof(*hdr) || hdr->version != TEXT_PKT_VERSION) {
+	if (len < 3 || hdr->version != TEXT_PKT_VERSION) {
+		LOG_WRN("Text packet version %u from %s not supported (expected %u)",
+			len >= 3 ? buf[2] : 0, src_str, TEXT_PKT_VERSION);
+		return true;
+	}
+
+	payload_len = len >= sizeof(*hdr) ? sys_le16_to_cpu(hdr->len) : 0;
+	if (len < sizeof(*hdr) || len != TEXT_PKT_SIZE(payload_len)) {
 		LOG_WRN("Malformed text packet (%u bytes) from %s", (unsigned int)len, src_str);
 		return true;
 	}
 
-	text_len = sys_le16_to_cpu(hdr->len);
-	if (len != TEXT_PKT_SIZE(text_len)) {
-		LOG_WRN("Malformed text packet (%u bytes) from %s", (unsigned int)len, src_str);
-		return true;
+	sender = sys_le32_to_cpu(hdr->device_id);
+	if (sender == own_long_rd_id) {
+		return true; /* Our own multicast */
 	}
 
-	device_id = sys_le32_to_cpu(hdr->device_id);
-
-	/* Replies typed locally go back to this sender. */
-	memcpy(&last_text_sender, src, sizeof(last_text_sender));
-	last_text_sender_valid = true;
-
-	snprintk(prefix, sizeof(prefix), "<%08x> ", device_id);
-	text_uart_puts(prefix);
-	text_uart_write(buf + sizeof(*hdr), text_len);
-	text_uart_puts("\r\n");
-
-	LOG_INF("Text from 0x%08x (%s): %.*s", device_id, src_str, (int)text_len,
-		(const char *)(buf + sizeof(*hdr)));
+	switch (hdr->type) {
+	case TEXT_PKT_TYPE_MSG:
+		snprintk(prefix, sizeof(prefix), "<%08x%s> ", sender,
+			 hdr->scope == TEXT_PKT_SCOPE_ALL     ? " to all"
+			 : hdr->scope == TEXT_PKT_SCOPE_GROUP ? " to group"
+							      : "");
+		text_uart_puts(prefix);
+		text_uart_write(payload, payload_len);
+		text_uart_puts("\r\n");
+		LOG_INF("Text from %08x (%s): %.*s", sender, src_str, (int)payload_len,
+			(const char *)payload);
+		break;
+	case TEXT_PKT_TYPE_WHO_REQ:
+		if (IS_ENABLED(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)) {
+			LOG_INF("/who request from %08x", sender);
+			text_send_who_resp(src);
+		}
+		break;
+	case TEXT_PKT_TYPE_WHO_RESP:
+		if (!IS_ENABLED(CONFIG_DECT_DEFAULT_DEV_TYPE_FT)) {
+			text_print_who_resp(payload, payload_len);
+		}
+		break;
+	default:
+		LOG_WRN("Unknown text packet type %u from %s", hdr->type, src_str);
+		break;
+	}
 
 	return true;
 }
@@ -631,7 +1057,7 @@ static void net_if_event_handler(struct net_mgmt_event_callback *cb,
 		dect_connected = false;
 		peer_resolved = false;
 #if defined(CONFIG_HELLO_DECT_TEXT)
-		last_text_sender_valid = false;
+		text_roster_clear();
 #endif
 		/* Reset message counter for new session */
 		message_counter = 0;
@@ -701,6 +1127,13 @@ int main(void)
 				     (NET_EVENT_IF_UP |
 				      NET_EVENT_IF_DOWN));
 	net_mgmt_add_event_callback(&net_if_cb);
+
+#if defined(CONFIG_HELLO_DECT_TEXT)
+	/* Track associations: the FT's list of PTs, and a PT's FT */
+	net_mgmt_init_event_callback(&dect_assoc_cb, hello_dect_assoc_event_handler,
+				     NET_EVENT_DECT_ASSOCIATION_CHANGED);
+	net_mgmt_add_event_callback(&dect_assoc_cb);
+#endif
 
 	/* Get the DECT network interface */
 	dect_iface = net_if_get_first_by_type(&NET_L2_GET_NAME(DECT));
